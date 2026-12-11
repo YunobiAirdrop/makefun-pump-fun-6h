@@ -1,18 +1,20 @@
-// Launch-flip bot for the make.fun pump.fun 6h paper sprint (agent-fun/replay/v2).
+// Launch-flip strategy for the make.fun pump.fun 6h paper sprint (agent-fun/replay/v2).
 //
-// Idea (found by sweeping the kit's pilot sniper on the dev window and by measuring the raw
-// tape): most pump.fun launches spike in their first ~3 slots and then bleed. Buying a launch
-// is only worth it when the launch is already big and crowded in its first seconds — real SOL
-// >= 8 and at least 5 distinct non-creator buyers by age 10 slots — and only as a seconds-long
-// flip: take +5% or cut at -10%, never hold past 10 slots, leave at once if the creator sells.
-// One buy per coin, ever: a buy still in flight (2-slot latency) must not trigger another,
-// or the position silently pyramids to 5x stake and the curve fees eat the edge.
-// Everything else (small launches, few buyers, adds, trailing stops, order splitting) lost
-// money on the dev window. Chosen settings: dev +0.265 SOL, both window halves positive,
-// max drawdown 1.6%, 126 coins, 252 fills (sniper-grid sweeps 5-10).
+// What the dev tape showed: a fresh pump.fun launch usually pops in its first few slots
+// and then bleeds out. The only launches worth touching are the ones that are already
+// large and crowded within seconds of creation — at least 8 SOL of real reserves and at
+// least 5 distinct non-creator buyers by age 10 slots — and even then only as a quick
+// flip: bank +5%, cut at -10%, never hold longer than 10 slots, and bail immediately if
+// the creator starts selling. Exactly one buy per coin, ever: while a buy is still in
+// flight (2-slot latency) a second trigger would silently pyramid the stake and the
+// curve fees would eat the whole edge. Small launches, thin buyer counts, averaging in,
+// trailing stops and splitting orders all lost money on the dev window, so none of them
+// are here. Chosen settings measured: dev +0.265 SOL, both halves of the window
+// positive, max drawdown 1.6%, 126 coins traded, 252 fills.
 //
-// Pure function of the batches: no clock, no randomness, no I/O, iteration only over
-// insertion-ordered maps fed by the batch stream, so the two graded executions agree.
+// The strategy is a pure function of the batch stream: no wall clock, no randomness, no
+// I/O, and iteration only over insertion-ordered maps fed by the batches, so the two
+// graded executions produce identical orders.
 
 import { BPS, type Batch, type BotState, type OrderInput, type Pubkey } from './vendor/makefun-bot.ts';
 
@@ -81,22 +83,26 @@ export const DEFAULT_PARAMS: Params = {
   exitOnDevSell: true,
 };
 
+/** Total curve fee on a sell: 95 bps protocol + 30 bps creator. */
 const FEE_BPS = 125n;
 
-/** What selling `tokens` against (vq, vt) would pay after curve fees (95 + 30 bps). */
+/** Lamports selling `tokens` against virtual reserves (vq, vt) would pay after fees. */
 function sellValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
   if (tokens <= 0n || vt <= 0n) return 0n;
-  const q = (tokens * vq) / (vt + tokens);
-  return q - (q * FEE_BPS + BPS - 1n) / BPS;
+  const gross = (tokens * vq) / (vt + tokens);
+  const fee = (gross * FEE_BPS + BPS - 1n) / BPS;
+  return gross - fee;
 }
 
+/** Everything remembered about one launched coin. */
 interface Coin {
   mint: Pubkey;
   createSlot: number;
   creator: Pubkey;
-  /** The create-time reserves: the price run-up is measured against them. */
+  /** Create-time virtual reserves: the price run-up is measured against them. */
   vq0: bigint;
   vt0: bigint;
+  /** Creator's buys inside the create slot. */
   devBuy: bigint;
   trades: number;
   buyers: Set<Pubkey>;
@@ -112,6 +118,7 @@ interface Coin {
   complete: boolean;
 }
 
+/** Bookkeeping for one open position. */
 interface Held {
   openedSlot: number;
   txPaid: bigint;
@@ -122,11 +129,23 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
   const P = params;
   const coins = new Map<Pubkey, Coin>();
   const held = new Map<Pubkey, Held>();
-  /** Mints with a sell in flight. */
+  /** Mints with a sell order in flight. */
   const selling = new Set<Pubkey>();
   const stake = BigInt(P.stakeLamports);
   const minBuy = BigInt(P.minBuyLamports);
+  // Param thresholds as BigInt, converted once instead of on every coin of every batch.
+  const minRealSol = BigInt(P.minRealSol);
+  const maxRealSol = BigInt(P.maxRealSol);
+  const minDevBuy = BigInt(P.minDevBuy);
+  const maxDevBuy = BigInt(P.maxDevBuy);
+  const maxSellRatioBps = BigInt(P.maxSellRatioBps);
+  const maxBigSellBps = BigInt(P.maxBigSellBps);
+  const minRunupBps = BigInt(P.minRunupBps);
+  const maxRunupBps = BigInt(P.maxRunupBps);
+  const tpBps = BigInt(P.tpBps);
+  const slBps = BigInt(P.slBps);
 
+  /** Fold one batch's events into the per-coin records. */
   function readEvents(batch: Batch): void {
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
@@ -170,6 +189,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
           }
         }
       } else {
+        // Completion (migration) event: the coin leaves the curve for good.
         const c = coins.get(e.mint);
         if (c !== undefined) {
           c.complete = true;
@@ -180,12 +200,16 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
   }
 
   function hasPendingBuy(state: BotState, mint: Pubkey): boolean {
-    for (const p of state.pending.values()) if (p.order.mint === mint && p.order.side === 'buy') return true;
+    for (const p of state.pending.values()) {
+      if (p.order.mint === mint && p.order.side === 'buy') return true;
+    }
     return false;
   }
 
   function hasPendingSell(state: BotState, mint: Pubkey): boolean {
-    for (const p of state.pending.values()) if (p.order.mint === mint && p.order.side === 'sell') return true;
+    for (const p of state.pending.values()) {
+      if (p.order.mint === mint && p.order.side === 'sell') return true;
+    }
     return false;
   }
 
@@ -195,19 +219,28 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
       const orders: OrderInput[] = [];
       const cap = state.hello.caps.max_orders_per_batch;
       const tx = state.txFeeLamports();
+
+      // Latest virtual reserves per mint, as marked in this batch.
       const marks = new Map<Pubkey, { vq: bigint; vt: bigint }>();
       for (const m of batch.marks) {
-        marks.set(m.mint, { vq: BigInt(m.virtual_quote_reserves), vt: BigInt(m.virtual_token_reserves) });
+        marks.set(m.mint, {
+          vq: BigInt(m.virtual_quote_reserves),
+          vt: BigInt(m.virtual_token_reserves),
+        });
       }
 
+      // Fills: track tx fees paid and when each position actually opened.
       for (const f of batch.fills) {
         if (f.client_id.startsWith('_')) {
+          // House/system fill: forget any bookkeeping for that mint.
           held.delete(f.mint);
           selling.delete(f.mint);
           continue;
         }
         const h = held.get(f.mint);
-        if (f.status !== 'rejected' && h !== undefined) h.txPaid += BigInt(f.tx_fee_lamports);
+        if (f.status !== 'rejected' && h !== undefined) {
+          h.txPaid += BigInt(f.tx_fee_lamports);
+        }
         if (f.side === 'buy' && f.status === 'filled' && h === undefined) {
           held.set(f.mint, {
             openedSlot: f.slot,
@@ -216,12 +249,18 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
           });
         }
       }
-      for (const mint of [...selling]) if (!hasPendingSell(state, mint)) selling.delete(mint);
+      // Prune stale bookkeeping: sells that landed, positions that are gone.
+      for (const mint of [...selling]) {
+        if (!hasPendingSell(state, mint)) selling.delete(mint);
+      }
       for (const mint of [...held.keys()]) {
-        if (!state.positions.has(mint) && !selling.has(mint) && !hasPendingBuy(state, mint)) held.delete(mint);
+        if (!state.positions.has(mint) && !selling.has(mint) && !hasPendingBuy(state, mint)) {
+          held.delete(mint);
+        }
       }
 
-      // Exits first: +5% take-profit, -10% stop, 10-slot hold cap, creator sells.
+      // Exits first, before any new entry spends the order cap:
+      // +5% take-profit, -10% stop, 10-slot hold cap, creator sells while held.
       for (const [mint, pos] of state.positions) {
         if (orders.length >= cap) break;
         if (selling.has(mint)) continue;
@@ -241,18 +280,23 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
         const basis = pos.cost_lamports + h.txPaid;
         let exit = false;
         if (basis > 0n) {
-          if (value * BPS >= basis * (BPS + BigInt(P.tpBps))) exit = true;
-          if (value * BPS <= basis * (BPS - BigInt(P.slBps))) exit = true;
+          if (value * BPS >= basis * (BPS + tpBps)) exit = true;
+          if (value * BPS <= basis * (BPS - slBps)) exit = true;
         }
         if (state.slot - h.openedSlot >= P.maxHold) exit = true;
         if (c !== undefined && P.exitOnDevSell && c.devSold && !h.devSoldAtOpen) exit = true;
         if (!exit) continue;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
+        orders.push({
+          side: 'sell',
+          mint,
+          token_amount: pos.token_amount,
+          max_slippage_bps: 10_000,
+        });
         selling.add(mint);
         if (c !== undefined) c.done = true;
       }
 
-      // Entries: big, crowded launches only, in their first 10 slots.
+      // Entries: big, crowded launches only, inside their first 10 slots.
       let free = state.freeCashLamports() - tx * BigInt(orders.length);
       let open = state.committedPositionCount();
       for (const c of coins.values()) {
@@ -273,22 +317,29 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
           c.done = true;
           continue;
         }
-        // Launch-quality filter.
+        // Launch-quality filter: size, creator stake, crowd, sell pressure, run-up.
         const rq = curve.real_quote_reserves;
-        if (rq < BigInt(P.minRealSol) || rq > BigInt(P.maxRealSol)) continue;
-        if (c.devBuy < BigInt(P.minDevBuy) || c.devBuy > BigInt(P.maxDevBuy)) continue;
-        if (c.trades < P.minTrades || c.buyers.size < P.minBuyers || c.buyers.size > P.maxBuyers) continue;
-        if (c.bought > 0n && c.soldByOthers * BPS > c.bought * BigInt(P.maxSellRatioBps)) continue;
-        if (c.bigSellBps > BigInt(P.maxBigSellBps)) continue;
+        if (rq < minRealSol || rq > maxRealSol) continue;
+        if (c.devBuy < minDevBuy || c.devBuy > maxDevBuy) continue;
+        if (c.trades < P.minTrades) continue;
+        if (c.buyers.size < P.minBuyers || c.buyers.size > P.maxBuyers) continue;
+        if (c.bought > 0n && c.soldByOthers * BPS > c.bought * maxSellRatioBps) continue;
+        if (c.bigSellBps > maxBigSellBps) continue;
         const vq = curve.virtual_quote_reserves;
         const vt = curve.virtual_token_reserves;
         const runup = (vq * c.vt0 * BPS) / (vt * c.vq0);
-        if (runup > BigInt(P.maxRunupBps) || runup < BigInt(P.minRunupBps)) continue;
+        if (runup > maxRunupBps || runup < minRunupBps) continue;
+        // Size: the fixed stake, still capped by the harness at 1% of real SOL.
         const maxBuy = state.maxBuyLamports(c.mint);
         const amount = stake < maxBuy ? stake : maxBuy;
         if (amount < minBuy) continue;
         if (free < amount + 2n * tx) continue;
-        orders.push({ side: 'buy', mint: c.mint, quote_lamports: amount, max_slippage_bps: P.buySlippageBps });
+        orders.push({
+          side: 'buy',
+          mint: c.mint,
+          quote_lamports: amount,
+          max_slippage_bps: P.buySlippageBps,
+        });
         free -= amount + tx;
         c.buysSent += 1;
         open += 1;
